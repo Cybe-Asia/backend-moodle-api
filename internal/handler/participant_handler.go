@@ -28,7 +28,8 @@ func (h *ParticipantHandler) RegisterEnroll(c *gin.Context) {
 	}
 
 	actorID := middleware.GetUserID(c)
-	resp, err := h.svc.RegisterAndEnroll(context.Background(), req, actorID, c.ClientIP())
+	actorRole := middleware.GetRole(c)
+	resp, err := h.svc.RegisterAndEnroll(context.Background(), req, actorID, actorRole, c.ClientIP())
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return

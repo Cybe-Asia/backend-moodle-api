@@ -21,7 +21,9 @@ type RegisterEnrollRequest struct {
 	Firstname          string `json:"firstname" binding:"required"`
 	Lastname           string `json:"lastname" binding:"required"`
 	Email              string `json:"email" binding:"required,email"`
-	CategoryIDs        []int  `json:"category_ids" binding:"required,min=1"`
+	// CategoryIDs is used only by super_admin. For admin role, categories
+	// are loaded from admin_category_assignments and this field is ignored.
+	CategoryIDs        []int  `json:"category_ids"`
 	RoleID             int    `json:"role_id" binding:"required"`
 	StartDate          string `json:"start_date" binding:"required"`
 	EndDate            string `json:"end_date"` // empty = no expiry
@@ -63,11 +65,12 @@ type UnenrollRequest struct {
 // ─── Service ──────────────────────────────────────────────────────────────────
 
 type ParticipantService struct {
-	participantRepo *repository.ParticipantRepo
-	enrollmentRepo  *repository.EnrollmentRepo
-	moodleSvc       *service_moodle // lazy init wrapper
-	moodleConfigSvc *MoodleConfigService
-	db              *pgxpool.Pool
+	participantRepo   *repository.ParticipantRepo
+	enrollmentRepo    *repository.EnrollmentRepo
+	moodleSvc         *service_moodle
+	moodleConfigSvc   *MoodleConfigService
+	adminCategoryRepo *repository.AdminCategoryRepo
+	db                *pgxpool.Pool
 }
 
 // service_moodle is a thin helper that fetches the Moodle client on demand.
@@ -87,22 +90,45 @@ func NewParticipantService(
 	pRepo *repository.ParticipantRepo,
 	eRepo *repository.EnrollmentRepo,
 	moodleConfigSvc *MoodleConfigService,
+	adminCategoryRepo *repository.AdminCategoryRepo,
 	db *pgxpool.Pool,
 ) *ParticipantService {
 	return &ParticipantService{
-		participantRepo: pRepo,
-		enrollmentRepo:  eRepo,
-		moodleSvc:       &service_moodle{configSvc: moodleConfigSvc},
-		moodleConfigSvc: moodleConfigSvc,
-		db:              db,
+		participantRepo:   pRepo,
+		enrollmentRepo:    eRepo,
+		moodleSvc:         &service_moodle{configSvc: moodleConfigSvc},
+		moodleConfigSvc:   moodleConfigSvc,
+		adminCategoryRepo: adminCategoryRepo,
+		db:                db,
 	}
 }
 
 // RegisterAndEnroll creates a Moodle user and enrolls them in all courses under given categories.
-func (s *ParticipantService) RegisterAndEnroll(ctx context.Context, req RegisterEnrollRequest, actorID, ip string) (*RegisterEnrollResponse, error) {
+// actorRole must be "admin" or "super_admin":
+//   - "admin"       → categories are loaded from admin_category_assignments (req.CategoryIDs ignored)
+//   - "super_admin" → categories come from req.CategoryIDs
+func (s *ParticipantService) RegisterAndEnroll(ctx context.Context, req RegisterEnrollRequest, actorID, actorRole, ip string) (*RegisterEnrollResponse, error) {
 	mSvc, err := s.moodleSvc.get(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	// Resolve category IDs based on role
+	categoryIDs := req.CategoryIDs
+	if actorRole == "admin" {
+		assigned, err := s.adminCategoryRepo.GetByAdminID(ctx, actorID)
+		if err != nil {
+			return nil, fmt.Errorf("load admin categories: %w", err)
+		}
+		if len(assigned) == 0 {
+			return nil, fmt.Errorf("no categories assigned to your account — contact the super admin")
+		}
+		categoryIDs = make([]int, len(assigned))
+		for i, c := range assigned {
+			categoryIDs[i] = c.CategoryID
+		}
+	} else if len(categoryIDs) == 0 {
+		return nil, fmt.Errorf("category_ids is required")
 	}
 
 	// Step A: Create user in Moodle
@@ -126,9 +152,9 @@ func (s *ParticipantService) RegisterAndEnroll(ctx context.Context, req Register
 		err        error
 	}
 
-	results := make([]catResult, len(req.CategoryIDs))
+	results := make([]catResult, len(categoryIDs))
 	var wg sync.WaitGroup
-	for i, catID := range req.CategoryIDs {
+	for i, catID := range categoryIDs {
 		wg.Add(1)
 		go func(idx, cid int) {
 			defer wg.Done()
@@ -312,7 +338,8 @@ func (s *ParticipantService) UpdateEnrollment(ctx context.Context, moodleUserID 
 	return nil
 }
 
-// Unenroll removes the given user from courses in Moodle and deletes DB records.
+// Unenroll removes the user from courses in Moodle and marks DB records as 'unenrolled' (soft delete).
+// Participants remain visible in the list with status 'unenrolled'.
 func (s *ParticipantService) Unenroll(ctx context.Context, moodleUserID int, req UnenrollRequest, actorID, ip string) error {
 	mSvc, err := s.moodleSvc.get(ctx)
 	if err != nil {
@@ -326,7 +353,7 @@ func (s *ParticipantService) Unenroll(ctx context.Context, moodleUserID int, req
 
 	courseIDs := req.CourseIDs
 
-	// If unenroll_all or category_ids provided, look up enrolled courses
+	// Resolve course IDs from unenroll_all or category filter
 	if req.UnenrollAll || len(req.CategoryIDs) > 0 {
 		enrollments, err := s.enrollmentRepo.GetByParticipantID(ctx, p.ID)
 		if err != nil {
@@ -337,6 +364,10 @@ func (s *ParticipantService) Unenroll(ctx context.Context, moodleUserID int, req
 			categorySet[cid] = true
 		}
 		for _, e := range enrollments {
+			// Only unenroll courses that are currently active/pending/suspended
+			if e.Status == models.StatusUnenrolled {
+				continue
+			}
 			if req.UnenrollAll || categorySet[e.CategoryID] {
 				courseIDs = append(courseIDs, e.CourseID)
 			}
@@ -347,6 +378,7 @@ func (s *ParticipantService) Unenroll(ctx context.Context, moodleUserID int, req
 		return nil
 	}
 
+	// Call Moodle API to unenroll
 	unenrolments := make([]moodle.Unenrolment, len(courseIDs))
 	for i, cid := range courseIDs {
 		unenrolments[i] = moodle.Unenrolment{UserID: moodleUserID, CourseID: cid}
@@ -355,8 +387,15 @@ func (s *ParticipantService) Unenroll(ctx context.Context, moodleUserID int, req
 		return err
 	}
 
-	if err := s.enrollmentRepo.DeleteByCourseIDs(ctx, p.ID, courseIDs); err != nil {
-		return err
+	// Soft delete: mark as 'unenrolled' instead of deleting rows
+	if req.UnenrollAll {
+		if err := s.enrollmentRepo.SoftUnenrollAll(ctx, p.ID); err != nil {
+			return err
+		}
+	} else {
+		if err := s.enrollmentRepo.SoftUnenrollByCourseIDs(ctx, p.ID, courseIDs); err != nil {
+			return err
+		}
 	}
 
 	_ = utils.WriteLog(ctx, s.db, actorID, "unenroll", "enrollment", fmt.Sprintf("%d", moodleUserID), req, nil, ip)
@@ -410,8 +449,8 @@ func (s *ParticipantService) GetEnrollmentStatus(ctx context.Context, moodleUser
 	}, nil
 }
 
-// ListParticipants returns a paginated list.
-func (s *ParticipantService) ListParticipants(ctx context.Context, filter repository.ParticipantFilter, page, limit int) ([]*models.Participant, int, error) {
+// ListParticipants returns a paginated list with enrollment summaries.
+func (s *ParticipantService) ListParticipants(ctx context.Context, filter repository.ParticipantFilter, page, limit int) ([]*repository.ParticipantWithSummary, int, error) {
 	return s.participantRepo.List(ctx, filter, page, limit)
 }
 

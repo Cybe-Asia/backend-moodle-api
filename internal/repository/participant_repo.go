@@ -9,6 +9,23 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// EnrollmentSummary is attached to each participant in list responses.
+type EnrollmentSummary struct {
+	Total      int    `json:"total"`
+	Active     int    `json:"active"`
+	Pending    int    `json:"pending"`
+	Expired    int    `json:"expired"`
+	Suspended  int    `json:"suspended"`
+	Unenrolled int    `json:"unenrolled"`
+	Overall    string `json:"overall"` // dominant status label
+}
+
+// ParticipantWithSummary is a participant + their enrollment summary.
+type ParticipantWithSummary struct {
+	models.Participant
+	Summary EnrollmentSummary `json:"enrollment_summary"`
+}
+
 type ParticipantRepo struct {
 	db *pgxpool.Pool
 }
@@ -52,11 +69,11 @@ func (r *ParticipantRepo) GetByMoodleID(ctx context.Context, moodleUserID int) (
 // ParticipantFilter defines list query filters.
 type ParticipantFilter struct {
 	Search string
-	Status string // enrollment status
+	Status string // enrollment status filter
 }
 
-// List returns participants with optional search/status filter.
-func (r *ParticipantRepo) List(ctx context.Context, filter ParticipantFilter, page, limit int) ([]*models.Participant, int, error) {
+// List returns participants with enrollment summary. Optionally filters by enrollment status.
+func (r *ParticipantRepo) List(ctx context.Context, filter ParticipantFilter, page, limit int) ([]*ParticipantWithSummary, int, error) {
 	offset := (page - 1) * limit
 
 	var conditions []string
@@ -64,9 +81,20 @@ func (r *ParticipantRepo) List(ctx context.Context, filter ParticipantFilter, pa
 	argIdx := 1
 
 	if filter.Search != "" {
-		conditions = append(conditions, "(p.username ILIKE $"+itoa(argIdx)+" OR p.email ILIKE $"+itoa(argIdx)+" OR p.firstname ILIKE $"+itoa(argIdx)+" OR p.lastname ILIKE $"+itoa(argIdx)+")")
+		conditions = append(conditions, "(p.username ILIKE $"+itoa(argIdx)+" OR p.email ILIKE $"+itoa(argIdx)+
+			" OR p.firstname ILIKE $"+itoa(argIdx)+" OR p.lastname ILIKE $"+itoa(argIdx)+")")
 		args = append(args, "%"+filter.Search+"%")
 		argIdx++
+	}
+
+	// Status filter: only participants who have at least one enrollment with this status
+	havingClause := ""
+	if filter.Status != "" {
+		conditions = append(conditions,
+			"EXISTS (SELECT 1 FROM enrollments e2 WHERE e2.participant_id = p.id AND e2.status = $"+itoa(argIdx)+")")
+		args = append(args, filter.Status)
+		argIdx++
+		_ = havingClause
 	}
 
 	where := ""
@@ -80,30 +108,70 @@ func (r *ParticipantRepo) List(ctx context.Context, filter ParticipantFilter, pa
 	}
 
 	// Add pagination args
+	limitArg := argIdx
+	offsetArg := argIdx + 1
 	args = append(args, limit, offset)
-	rows, err := r.db.Query(ctx, `
-		SELECT p.id, p.moodle_user_id, p.username, p.firstname, p.lastname, p.email,
-		       p.idnumber, p.moodle_login_url, p.created_by, p.created_at
-		FROM participants p `+where+`
+
+	const q = `
+		SELECT
+			p.id, p.moodle_user_id, p.username, p.firstname, p.lastname, p.email,
+			p.idnumber, p.moodle_login_url, p.created_by, p.created_at,
+			-- enrollment summary
+			COUNT(e.id)                                             AS total,
+			COUNT(e.id) FILTER (WHERE e.status = 'active')         AS active,
+			COUNT(e.id) FILTER (WHERE e.status = 'pending')        AS pending,
+			COUNT(e.id) FILTER (WHERE e.status = 'expired')        AS expired,
+			COUNT(e.id) FILTER (WHERE e.status = 'suspended')      AS suspended,
+			COUNT(e.id) FILTER (WHERE e.status = 'unenrolled')     AS unenrolled
+		FROM participants p
+		LEFT JOIN enrollments e ON e.participant_id = p.id
+		`
+
+	rows, err := r.db.Query(ctx, q+where+`
+		GROUP BY p.id
 		ORDER BY p.created_at DESC
-		LIMIT $`+itoa(argIdx)+` OFFSET $`+itoa(argIdx+1), args...)
+		LIMIT $`+itoa(limitArg)+` OFFSET $`+itoa(offsetArg), args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 
-	var results []*models.Participant
+	var results []*ParticipantWithSummary
 	for rows.Next() {
-		p := &models.Participant{}
+		pw := &ParticipantWithSummary{}
+		p := &pw.Participant
+		s := &pw.Summary
 		if err := rows.Scan(
 			&p.ID, &p.MoodleUserID, &p.Username, &p.Firstname, &p.Lastname, &p.Email,
 			&p.IDNumber, &p.MoodleLoginURL, &p.CreatedBy, &p.CreatedAt,
+			&s.Total, &s.Active, &s.Pending, &s.Expired, &s.Suspended, &s.Unenrolled,
 		); err != nil {
 			return nil, 0, err
 		}
-		results = append(results, p)
+		s.Overall = overallStatus(s)
+		results = append(results, pw)
 	}
 	return results, total, rows.Err()
+}
+
+// overallStatus picks the most relevant status from the summary.
+func overallStatus(s *EnrollmentSummary) string {
+	if s.Total == 0 {
+		return "no enrollments"
+	}
+	if s.Active > 0 {
+		return "active"
+	}
+	if s.Pending > 0 {
+		return "pending"
+	}
+	if s.Suspended > 0 {
+		return "suspended"
+	}
+	if s.Expired > 0 {
+		return "expired"
+	}
+	return "unenrolled"
 }
 
 func itoa(i int) string {

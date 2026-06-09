@@ -7,16 +7,18 @@ import (
 	"strconv"
 
 	"github.com/fauziagst/moodle-api-cms/internal/middleware"
+	"github.com/fauziagst/moodle-api-cms/internal/repository"
 	"github.com/fauziagst/moodle-api-cms/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
 type AdminHandler struct {
-	svc *service.AdminService
+	svc         *service.AdminService
+	categoryRepo *repository.AdminCategoryRepo
 }
 
-func NewAdminHandler(svc *service.AdminService) *AdminHandler {
-	return &AdminHandler{svc: svc}
+func NewAdminHandler(svc *service.AdminService, categoryRepo *repository.AdminCategoryRepo) *AdminHandler {
+	return &AdminHandler{svc: svc, categoryRepo: categoryRepo}
 }
 
 // POST /api/super-admin/admins
@@ -111,4 +113,69 @@ func (h *AdminHandler) ResetPassword(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true})
+}
+
+// GET /api/super-admin/admins/:id/categories
+// Returns the Moodle categories assigned to an admin.
+func (h *AdminHandler) GetCategories(c *gin.Context) {
+	adminID := c.Param("id")
+	cats, err := h.categoryRepo.GetByAdminID(context.Background(), adminID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get categories"})
+		return
+	}
+	if cats == nil {
+		cats = []repository.AdminCategory{}
+	}
+	c.JSON(http.StatusOK, gin.H{"data": cats})
+}
+
+// PUT /api/super-admin/admins/:id/categories
+// Replaces ALL category assignments for an admin.
+// Body: { "categories": [{ "category_id": 2, "category_name": "Training" }] }
+func (h *AdminHandler) SetCategories(c *gin.Context) {
+	adminID := c.Param("id")
+
+	var req struct {
+		Categories []struct {
+			CategoryID   int    `json:"category_id" binding:"required"`
+			CategoryName string `json:"category_name"`
+		} `json:"categories" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	actorID := middleware.GetUserID(c)
+
+	cats := make([]repository.AdminCategory, len(req.Categories))
+	for i, rc := range req.Categories {
+		cats[i] = repository.AdminCategory{
+			CategoryID:   rc.CategoryID,
+			CategoryName: rc.CategoryName,
+		}
+	}
+
+	if err := h.categoryRepo.ReplaceAll(context.Background(), adminID, actorID, cats); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save categories"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "admin_id": adminID, "categories_assigned": len(cats)})
+}
+
+// GET /api/my-categories
+// Returns the Moodle categories assigned to the currently-logged-in admin.
+func (h *AdminHandler) MyCategories(c *gin.Context) {
+	userID := middleware.GetUserID(c)
+	cats, err := h.categoryRepo.GetByAdminID(context.Background(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get categories"})
+		return
+	}
+	if cats == nil {
+		cats = []repository.AdminCategory{}
+	}
+	c.JSON(http.StatusOK, cats)
 }

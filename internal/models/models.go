@@ -58,10 +58,11 @@ type Participant struct {
 type EnrollmentStatus string
 
 const (
-	StatusPending   EnrollmentStatus = "pending"
-	StatusActive    EnrollmentStatus = "active"
-	StatusExpired   EnrollmentStatus = "expired"
-	StatusSuspended EnrollmentStatus = "suspended"
+	StatusPending    EnrollmentStatus = "pending"
+	StatusActive     EnrollmentStatus = "active"
+	StatusExpired    EnrollmentStatus = "expired"
+	StatusSuspended  EnrollmentStatus = "suspended"
+	StatusUnenrolled EnrollmentStatus = "unenrolled"
 )
 
 type Enrollment struct {

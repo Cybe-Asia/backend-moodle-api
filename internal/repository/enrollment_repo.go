@@ -97,8 +97,9 @@ func (r *EnrollmentRepo) UpdateBatch(ctx context.Context, participantID string, 
 	return tx.Commit(ctx)
 }
 
-// DeleteByCourseIDs marks enrollments as deleted (hard delete from DB but logged via audit).
-func (r *EnrollmentRepo) DeleteByCourseIDs(ctx context.Context, participantID string, courseIDs []int) error {
+// SoftUnenrollByCourseIDs marks enrollments as 'unenrolled' (soft delete).
+// The rows are kept so the participant's history remains visible.
+func (r *EnrollmentRepo) SoftUnenrollByCourseIDs(ctx context.Context, participantID string, courseIDs []int) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -106,14 +107,27 @@ func (r *EnrollmentRepo) DeleteByCourseIDs(ctx context.Context, participantID st
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	for _, cid := range courseIDs {
-		if _, err := tx.Exec(ctx,
-			`DELETE FROM enrollments WHERE participant_id=$1 AND course_id=$2`,
+		if _, err := tx.Exec(ctx, `
+			UPDATE enrollments
+			SET status = 'unenrolled', suspend = FALSE, updated_at = NOW()
+			WHERE participant_id = $1 AND course_id = $2`,
 			participantID, cid,
 		); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// SoftUnenrollAll marks ALL enrollments of a participant as 'unenrolled'.
+func (r *EnrollmentRepo) SoftUnenrollAll(ctx context.Context, participantID string) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE enrollments
+		SET status = 'unenrolled', suspend = FALSE, updated_at = NOW()
+		WHERE participant_id = $1 AND status != 'unenrolled'`,
+		participantID,
+	)
+	return err
 }
 
 // ComputeStatus derives the enrollment status from timestamps and suspend flag.
